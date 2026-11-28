@@ -17,16 +17,25 @@ public class LocalDispatcher {
     public record ReconcileReport(int attempted,int failed){}
     private final EventMapper db; private final BookingService booking; private final TransactionTemplate tx;
     public LocalDispatcher(EventMapper db,BookingService booking,TransactionTemplate tx) { this.db=db; this.booking=booking; this.tx=tx; }
-    @Scheduled(fixedDelay=700)
+    @Scheduled(fixedDelay=700,scheduler="outboxScheduler")
     public void tick() {
         if(!isLocal()) return;
         for(Outbox e:db.dispatchable(booking.now())) {
+            if(e.topic().equals("ORDER_DEADLINE")) {
+                var order=db.order(e.aggregateId());
+                if(order!=null && order.expiresAt().isAfter(booking.now())) {
+                    // The local adapter has no broker timer: park future work,
+                    // without spending a retry or blocking ready events behind it.
+                    db.deferLocalDeadline(e.id(),order.expiresAt(),booking.now());continue;
+                }
+            }
             String token=BookingService.id();
             if(db.leaseEvent(e.id(),token,booking.now(),booking.now().plusSeconds(30))!=1) continue;
             try {
                 tx.executeWithoutResult(s -> {
                     if(db.received("local",e.id())==0) {
                         if(e.topic().equals("BOOKING_ACCEPTED")) booking.allocate(e.payload());
+                        else if(e.topic().equals("ORDER_DEADLINE")) booking.expire(e.aggregateId());
                         else {
                             String user=e.payload();
                             if(e.topic().startsWith("ORDER_")||e.topic().equals("WAITLIST_JOINED"))
@@ -45,7 +54,7 @@ public class LocalDispatcher {
     private boolean isLocal() { return "local".equals(messaging); }
     /** Independent DB scan is the recovery path even when a delay message is lost. */
     @org.springframework.beans.factory.annotation.Value("${app.reconcile-enabled:true}") private boolean reconcileEnabled;
-    @Scheduled(fixedDelay=2000)
+    @Scheduled(fixedDelay=2000,scheduler="reconcileScheduler")
     public void reconcile() {
         if(!reconcileEnabled) return;
         reconcileNow();

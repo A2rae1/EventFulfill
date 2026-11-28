@@ -32,14 +32,18 @@ class MqRecoveryIntegrationTest {
     }
     static class FaultConsumer extends EventConsumer {
         final Map<String,AtomicInteger> faults=new ConcurrentHashMap<>();
+        final Map<String,long[]> deliveries=new ConcurrentHashMap<>();
         FaultConsumer(EventMapper db,BookingService booking){super(db,booking);}
         public void fail(String id,int count){faults.put(id,new AtomicInteger(count));}
         public void clear(String id){faults.remove(id);}
+        public long[] delivery(String id){return deliveries.get(id);}
         @Override @Transactional(rollbackFor=Exception.class)
         public void consume(String id,String topic,String aggregate,String payload)throws Exception{
             AtomicInteger remaining=faults.get(id);
             if(remaining!=null&&(remaining.get()<0||remaining.getAndDecrement()>0))throw new IllegalStateException("Integration-injected consumer failure");
+            long start=System.currentTimeMillis();
             super.consume(id,topic,aggregate,payload);
+            deliveries.put(id,new long[]{start,System.currentTimeMillis()});
         }
     }
     @Autowired FaultConsumer consumer;@Autowired EventMapper db;@Autowired BookingService clock;
@@ -51,10 +55,43 @@ class MqRecoveryIntegrationTest {
     }
     @Test void transientFailureIsActuallyRedeliveredAndAppliesBusinessOnce()throws Exception{
         String id=prepare();consumer.fail(id,1);send(id);
-        await().atMost(Duration.ofSeconds(35)).untilAsserted(()->assertThat(db.received("rocketmq",id)).isEqualTo(1));
+        await().atMost(Duration.ofSeconds(35)).untilAsserted(()->{
+            assertThat(db.received("rocketmq",id)).isEqualTo(1);
+            // The receipt commits before the adapter marks diagnostics resolved.
+            assertThat(jdbc.queryForObject("SELECT status FROM consumer_failure WHERE event_id=?",String.class,id)).isEqualTo("RESOLVED");
+        });
         assertThat(jdbc.queryForObject("SELECT observations FROM consumer_failure WHERE event_id=?",Integer.class,id)).isGreaterThanOrEqualTo(1);
         assertThat(jdbc.queryForObject("SELECT status FROM consumer_failure WHERE event_id=?",String.class,id)).isEqualTo("RESOLVED");
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM notification WHERE event_id=?",Integer.class,id)).isEqualTo(1);
+    }
+
+    @Test void leasedOutboxKeepsTheRecordedTraceHeader() throws Exception {
+        String id=UUID.randomUUID().toString();
+        String parent="00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        db.insertOutbox(id,"ORDER_HELD",id,"trace-fixture",clock.now(),parent);
+        DefaultMQPullConsumer pull=new DefaultMQPullConsumer("trace-probe-"+UUID.randomUUID());
+        pull.setNamesrvAddr("127.0.0.1:19876");
+        pull.start();
+        try {
+            await().atMost(Duration.ofSeconds(25)).untilAsserted(()->{
+                boolean found=false;
+                for(var queue:pull.fetchSubscribeMessageQueues("event_recovery_it_v1")) {
+                    long offset=pull.searchOffset(queue,System.currentTimeMillis()-30_000);
+                    var result=pull.pull(queue,"ORDER_HELD",offset,256);
+                    if(result.getPullStatus()==PullStatus.FOUND) {
+                        for(var message:result.getMsgFoundList()) {
+                            if(id.equals(message.getKeys())) {
+                                assertThat(message.getUserProperty("traceparent")).isEqualTo(parent);
+                                found=true;
+                            }
+                        }
+                    }
+                }
+                assertThat(found).isTrue();
+            });
+        } finally {
+            pull.shutdown();
+        }
     }
     @Test void poisonMessageReachesRealDlqThenAuditedReplayRecovers()throws Exception{
         String id=prepare();consumer.fail(id,-1);send(id);

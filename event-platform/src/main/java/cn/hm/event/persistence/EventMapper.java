@@ -10,6 +10,14 @@ import org.apache.ibatis.annotations.*;
  * Session row is the serialization point. Always lock it before changing claims/orders/capacity.
  */
 public interface EventMapper {
+  @Insert("INSERT INTO booking_idempotency(user_id,idem_key,session_id) VALUES(#{user},#{key},#{session}) ON DUPLICATE KEY UPDATE user_id=VALUES(user_id)")
+  int reserveBookingKey(@Param("user") String user,@Param("key") String key,@Param("session") String session);
+
+  @Select("SELECT session_id,request_id FROM booking_idempotency WHERE user_id=#{user} AND idem_key=#{key} FOR UPDATE")
+  Map<String,Object> bookingKey(@Param("user") String user,@Param("key") String key);
+
+  @Update("UPDATE booking_idempotency SET request_id=#{request} WHERE user_id=#{user} AND idem_key=#{key}")
+  int bindBookingKey(@Param("user") String user,@Param("key") String key,@Param("request") String request);
   @Insert("INSERT INTO activity VALUES(#{id},#{ownerId},#{title},#{description},#{createdAt})")
   int insertActivity(Activity row);
 
@@ -73,6 +81,9 @@ public interface EventMapper {
       "SELECT * FROM booking_request WHERE session_id=#{sessionId} AND status='ACCEPTED' ORDER BY"
           + " seq FOR UPDATE")
   List<Booking> pending(String sessionId);
+
+  @Select("SELECT * FROM booking_request WHERE session_id=#{sessionId} AND status='ACCEPTED' ORDER BY seq LIMIT #{limit} FOR UPDATE")
+  List<Booking> pendingBatch(@Param("sessionId") String sessionId, @Param("limit") int limit);
 
   @Select("SELECT * FROM booking_request WHERE user_id=#{userId} ORDER BY seq DESC LIMIT 100")
   List<Booking> mine(String userId);
@@ -194,13 +205,15 @@ public interface EventMapper {
       @Param("now") LocalDateTime now,
       @Param("parent") String parent);
 
-  @Select("SELECT trace_parent FROM outbox_event WHERE id=#{id}")
-  String traceParent(String id);
-
   @Select(
-      "SELECT * FROM outbox_event WHERE (status='PENDING' AND available_at<=#{now}) OR"
+      "SELECT id,topic,aggregate_id,payload,status,attempts,available_at,created_at,last_error,"
+          + "lease_until,lease_token,trace_parent FROM outbox_event WHERE (status='PENDING' AND available_at<=#{now}) OR"
           + " (status='SENDING' AND lease_until<=#{now}) ORDER BY created_at LIMIT 100")
   List<Outbox> dispatchable(LocalDateTime now);
+
+  @Update("UPDATE outbox_event SET status='PENDING',available_at=#{at},lease_token=NULL,lease_until=NULL WHERE id=#{id} AND ((status='PENDING' AND available_at<#{at}) OR (status='SENDING' AND lease_until<=#{now}))")
+  int deferLocalDeadline(@Param("id") String id, @Param("at") LocalDateTime at, @Param("now") LocalDateTime now);
+
 
   @Update(
       "UPDATE outbox_event SET"
@@ -212,6 +225,15 @@ public interface EventMapper {
       @Param("token") String token,
       @Param("now") LocalDateTime now,
       @Param("until") LocalDateTime until);
+
+  @Update("<script>UPDATE outbox_event SET status='SENDING',lease_token=#{token},lease_until=#{until},attempts=attempts+1 WHERE ((status='PENDING' AND available_at &lt;= #{now}) OR (status='SENDING' AND lease_until &lt;= #{now})) AND id IN <foreach collection='ids' item='id' open='(' separator=',' close=')'>#{id}</foreach></script>")
+  int leaseEvents(@Param("ids") List<String> ids,@Param("token") String token,@Param("now") LocalDateTime now,@Param("until") LocalDateTime until);
+
+  @Select("<script>SELECT id FROM outbox_event WHERE status='SENDING' AND lease_token=#{token} AND id IN <foreach collection='ids' item='id' open='(' separator=',' close=')'>#{id}</foreach></script>")
+  List<String> leasedIds(@Param("ids") List<String> ids,@Param("token") String token);
+
+  @Update("<script>UPDATE outbox_event SET status='SENT',last_error=NULL WHERE status='SENDING' AND lease_token=#{token} AND id IN <foreach collection='ids' item='id' open='(' separator=',' close=')'>#{id}</foreach></script>")
+  int sentEvents(@Param("ids") List<String> ids,@Param("token") String token);
 
   @Update(
       "UPDATE outbox_event SET status='SENT',last_error=NULL WHERE id=#{id} AND status='SENDING'"

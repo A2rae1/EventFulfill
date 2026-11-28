@@ -15,4 +15,14 @@ public class AsyncWork {
         return pool;
     }
     @Bean("summaryExecutor") public ThreadPoolTaskExecutor summaryExecutor(){return pool(2,4,16);}
+    @Bean(name={"taskScheduler","reconcileScheduler"}) @Primary
+    public org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler reconcileScheduler(){
+        var scheduler=new org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler();
+        scheduler.setPoolSize(1);scheduler.setThreadNamePrefix("booking-reconcile-");return scheduler;
+    }
+    @Bean("outboxScheduler")
+    public org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler outboxScheduler(){
+        var scheduler=new org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler();
+        scheduler.setPoolSize(1);scheduler.setThreadNamePrefix("booking-outbox-");return scheduler;
+    }
 }

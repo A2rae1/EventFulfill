@@ -1,0 +1,19 @@
+# Round16: immutable deadline scheduling
+
+Base: `20c72333b30fd0843fecfc5bbff7fe5d9d0ae80e`.
+
+Real-clock SQL/RocketMQ testing with the compensating scanner disabled exposed duplicate waiting. The deadline event was not eligible for Outbox publication until expiry, then received an additional relative10-second broker delay. The baseline observed expiry/promotion lag was10.482s.
+
+The transaction now writes the deadline event as immediately publishable. The publisher reads the authoritative order expiry and uses RocketMQ5.3.2's absolute delivery timestamp, rounding sub-millisecond SQL precision upward to avoid early delivery. An already-due/retried event sends immediately; retries retain event identity and cannot extend the original deadline. Deadline messages remain outside the batch-send API. Missing orders follow the existing retry path instead of silently emitting an unscheduled message. No schema migration or new service is introduced.
+
+The local adapter has no broker timer. It parks future events at the order deadline without spending retries, conditionally clears expired publisher leases, and preserves active leases. At expiry it executes the same transactional expiration operation. This avoids early consumption and prevents future pending work from filling the ready-event page. A dedicated H2 integration test verifies no early receipt, no artificial retry, stale-lease recovery, active-lease fencing and eventual promotion. Existing scanner compensation is unchanged.
+
+Default suite37 passed/65 conditional skips. The real SQL/broker stepped suite runs two scenarios (1 hot/8 sessions),480 arrivals per scenario over60s at4/8/12 per second, with scanner/direct allocation disabled. Both before and after produce24 HELD/456 WAITING per scenario, exact capacity and drained booking wakeups. Post-fix observed final-state p95 is approximately720/892ms vs baseline678/857ms: no ordinary-arrival speedup claim. JVM heap/thread observations are only a few samples, not leak-proof evidence or a long soak. No HTTP/Redis limit or production QPS claim.
+
+Real expiry lag after the fix is1.003s; first final compiled delivery-path replay is0.837s (later millisecond-ceiling replay0.432s recorded separately), with scanner disabled and one retained place transferred to the waiter. These are polling observations for small fixtures, not an SLA guarantee. Final packaged/image JAR hashes match; exercised BookingService/RocketMqAdapter class hashes match the final build.
+
+Failures retained: the first setup used a broker container-advertised address with a native client and never reached load; a separate native fixture/Topic was used after restoring the correct broker config. A subsequent old drain predicate wrongly waited for future timer messages to be consumed after immediate publication; the predicate now excludes business deadlines later than the cutoff. The failure fixtures/logs are preserved, not erased to manufacture success.
+
+Self-review covered absolute UTC time conversion, already-expired retry, batch separation, missing-order failure, row/lease fences and local fallback behavior. No blocking finding remains for this change. Diagnostics/inbox reconciliation, quantified wakeup coalescing and substantially longer/multi-instance loads remain follow-ups. Local Git only, no remote push or learner mastery advancement.
+
+Primary basis: [RocketMQ5.3.2 Message API](https://github.com/apache/rocketmq/blob/rocketmq-all-5.3.2/common/src/main/java/org/apache/rocketmq/common/message/Message.java), [timer configuration](https://github.com/apache/rocketmq/blob/rocketmq-all-5.3.2/store/src/main/java/org/apache/rocketmq/store/config/MessageStoreConfig.java), [delay-message semantics](https://rocketmq.apache.org/docs/featureBehavior/02delaymessage/). Full evidence: workspace `项目八股/审查/2026-11-23/第十六轮/`.

@@ -16,5 +16,5 @@ public final class Rows {
     public record User(String id, String passwordHash, String role) {}
     public record Outbox(String id, String topic, String aggregateId, String payload, String status,
                          int attempts, LocalDateTime availableAt, LocalDateTime createdAt,
-                         String lastError, LocalDateTime leaseUntil, String leaseToken) {}
+                         String lastError, LocalDateTime leaseUntil, String leaseToken, String traceParent) {}
 }

@@ -8,18 +8,23 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 /**
- * All competing transitions lock session -> request/order -> ticket. Plain reads may only locate an
+ * Business transitions lock session -> request/order -> ticket. Submission first reserves its unique
+ * idempotency row, before the session lock. Plain reads may only locate an
  * immutable session/order identity. After the session lock, decisions and responses use current
  * reads, even if a caller established an RR snapshot.
  */
 @Service
 public class BookingService {
+  private static final int ALLOCATION_BATCH_SIZE = 32;
   private final EventMapper db;
   private final Clock clock;
+  private final TransactionRetrier transactions;
 
-  public BookingService(EventMapper db, Clock clock) {
+  @org.springframework.beans.factory.annotation.Autowired
+  public BookingService(EventMapper db, Clock clock, TransactionRetrier transactions) {
     this.db = db;
     this.clock = clock;
+    this.transactions = transactions;
   }
 
   public LocalDateTime now() {
@@ -90,22 +95,30 @@ public class BookingService {
   }
 
   /** Request acceptance is durable, not a promise that a place was allocated. */
-  @Transactional
   public Booking submit(String user, String sessionId, String key) {
     if (key == null || key.isBlank() || key.length() > 100)
       throw new DomainException(400, "IDEMPOTENCY_KEY", "需要1–100字符的幂等键");
+    return transactions.execute(()->submitOnce(user,sessionId,key));
+  }
+
+  private Booking submitOnce(String user,String sessionId,String key) {
+    // Reserve an actual unique row before acquiring aggregate locks: no missing-key locking read.
+    db.reserveBookingKey(user,key,sessionId);
+    var reservation=db.bookingKey(user,key);
+    if (!sessionId.equals(reservation.get("session_id")))
+      throw DomainException.conflict("同一幂等键不可用于不同场次");
     Session s = locked(sessionId);
-    Booking previous = db.currentByKey(user, key);
-    if (previous != null) {
-      if (!previous.sessionId().equals(sessionId)) throw DomainException.conflict("同一幂等键不可用于不同场次");
-      return previous;
-    }
+    if (reservation.get("request_id") instanceof String previous) return db.currentRequest(previous);
     if (!s.published()) throw DomainException.conflict("场次尚未发布");
     Booking active = db.currentActive(sessionId, user);
-    if (active != null) return active;
+    if (active != null) {
+      db.bindBookingKey(user,key,active.id());
+      return active;
+    }
     Booking b = new Booking(0, id(), sessionId, user, key, "ACCEPTED", null, now());
     db.insertRequest(b);
     db.claim(sessionId, user, b.id());
+    db.bindBookingKey(user,key,b.id());
     event("BOOKING_ACCEPTED", b.id(), sessionId);
     audit(user, "BOOKING_ACCEPTED", b.id(), sessionId);
     return db.currentRequest(b.id());
@@ -114,15 +127,24 @@ public class BookingService {
   @Transactional
   public void allocate(String sessionId) {
     Session session = locked(sessionId);
-    promote(session);
-    for (Booking b : db.pending(sessionId)) {
-      if (db.firstWait(sessionId) == null && db.take(sessionId) == 1) hold(b, "DIRECT", session);
+    int available = promote(session);
+    // One lookahead row signals continuation without rereading and locking another batch.
+    List<Booking> pending = db.pendingBatch(sessionId, ALLOCATION_BATCH_SIZE + 1);
+    boolean waitingWithCapacity = available > 0 && db.firstWait(sessionId) != null;
+    for (Booking b : pending.subList(0, Math.min(pending.size(), ALLOCATION_BATCH_SIZE))) {
+      if (available > 0 && !waitingWithCapacity) {
+        takeSeat(sessionId);
+        hold(b, "DIRECT", session);
+        available--;
+      }
       else {
         db.insertWait(new WaitEntry(id(), b.seq(), b.id(), sessionId, b.userId(), "WAITING"));
         db.requestState(b.id(), "WAITING", null);
         event("WAITLIST_JOINED", b.id(), b.userId());
       }
     }
+    if (pending.size() > ALLOCATION_BATCH_SIZE || waitingWithCapacity)
+      event("BOOKING_ACCEPTED", sessionId, sessionId);
   }
 
   private void hold(Booking b, String kind, Session session) {
@@ -141,17 +163,27 @@ public class BookingService {
     db.allocation(o.id(), o.sessionId());
     db.requestState(b.id(), "HELD", o.id());
     event("ORDER_HELD", o.id(), b.userId());
-    db.outbox(id(), "ORDER_DEADLINE", o.id(), b.userId(), o.expiresAt());
+    // Publish promptly; the broker timer uses the immutable order deadline.
+    db.outbox(id(), "ORDER_DEADLINE", o.id(), b.userId(), now());
     audit("system", "ORDER_HELD", o.id(), kind);
   }
 
-  private void promote(Session session) {
-    while (true) {
+  private int promote(Session session) {
+    int available = session.capacity() - session.used();
+    for (int processed = 0; processed < ALLOCATION_BATCH_SIZE && available > 0; processed++) {
       WaitEntry w = db.firstWait(session.id());
-      if (w == null || db.take(session.id()) == 0) return;
+      if (w == null) break;
+      takeSeat(session.id());
       db.waitState(w.requestId(), "OFFERED");
       hold(db.currentRequest(w.requestId()), "WAITLIST_OFFER", session);
+      available--;
     }
+    return available;
+  }
+
+  private void takeSeat(String sessionId) {
+    if (db.take(sessionId) != 1)
+      throw new IllegalStateException("Locked session has no available place: " + sessionId);
   }
 
   private Order lockOrder(String id) {
