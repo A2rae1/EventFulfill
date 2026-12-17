@@ -82,6 +82,19 @@ class OutboxBatchSafetyTest {
     verify(db).sentEvents(eq(List.of(first.id())),anyString());
     verify(producer,never()).send(org.mockito.ArgumentMatchers.<Collection<Message>>any());
   }
+
+  @Test void aLeaseThatExpiredDuringDatabaseWorkIsLeftForRecovery() throws Exception {
+    var first = event("ORDER_HELD");
+    var keys = List.of(first.id());
+    when(booking.now()).thenReturn(now, now, now.plusSeconds(30));
+    when(db.dispatchable(now)).thenReturn(List.of(first));
+    when(db.leaseEvents(eq(keys), anyString(), eq(now), eq(now.plusSeconds(30)))).thenReturn(1);
+
+    adapter.dispatch();
+
+    verify(producer, never()).send(any(Message.class));
+    verify(db, never()).sentEvents(anyList(), anyString());
+  }
   cn.hm.event.domain.Rows.Order order(LocalDateTime deadline) {
     return new cn.hm.event.domain.Rows.Order("o","r","s","u","HELD","INITIAL",100,deadline,0);
   }

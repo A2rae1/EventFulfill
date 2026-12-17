@@ -8,6 +8,7 @@ import jakarta.validation.Valid;
 import jakarta.validation.constraints.*;
 import java.time.Instant;
 import java.util.*;
+import java.util.concurrent.Semaphore;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.Authentication;
@@ -20,9 +21,12 @@ import org.springframework.web.bind.annotation.*;
 @RequestMapping("/api")
 public class EventController {
     private final EventMapper db; private final BookingService service; private final AdmissionGate gate;
+    private final BookingIntake intake;
+    private final Semaphore bookingRecovery = new Semaphore(4);
     private final PasswordEncoder passwords; private final JwtEncoder encoder; private final PaymentSignature signature;
-    public EventController(EventMapper db,BookingService service,AdmissionGate gate,PasswordEncoder passwords,JwtEncoder encoder,PaymentSignature signature) {
+    public EventController(EventMapper db,BookingService service,AdmissionGate gate,PasswordEncoder passwords,JwtEncoder encoder,PaymentSignature signature,BookingIntake intake) {
         this.db=db; this.service=service; this.gate=gate; this.passwords=passwords; this.encoder=encoder; this.signature=signature;
+        this.intake=intake;
     }
     public record Login(@NotBlank @Size(max=80) String username,@NotBlank @Size(max=200) String password) {}
     @PostMapping("/auth/login") public Map<String,Object> login(@Valid @RequestBody Login body,jakarta.servlet.http.HttpServletRequest request) {
@@ -51,7 +55,22 @@ public class EventController {
     public Session publish(Authentication auth,@PathVariable String id) { return service.publish(auth.getName(),id); }
     @PostMapping("/booking-requests") @ResponseStatus(HttpStatus.ACCEPTED)
     public Booking submit(Authentication auth,@RequestHeader("Idempotency-Key") String key,@Valid @RequestBody BookingInput body) {
-        gate.check("booking:"+auth.getName(),20,10000); return service.submit(auth.getName(),body.sessionId(),key);
+        return gate.withinBookingLimit(() -> admitAndSubmit(auth.getName(), body.sessionId(), key));
+    }
+    private Booking admitAndSubmit(String user, String sessionId, String key) {
+        try {
+            gate.check("booking:" + user, 20, 10000);
+        } catch (DomainException problem) {
+            if (!"ADMISSION_UNAVAILABLE".equals(problem.code()) || !bookingRecovery.tryAcquire()) throw problem;
+            try {
+                Booking existing = service.findSubmitted(user, sessionId, key);
+                if (existing != null) return existing;
+                throw problem;
+            } finally {
+                bookingRecovery.release();
+            }
+        }
+        return intake.submit(user, sessionId, key);
     }
     @GetMapping("/booking-requests") public List<Booking> mine(Authentication auth) { return db.mine(auth.getName()); }
     @GetMapping("/booking-requests/{id}") public Booking request(Authentication auth,@PathVariable String id) { return service.request(auth.getName(),id); }

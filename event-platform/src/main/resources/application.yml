@@ -25,6 +25,10 @@ mybatis-plus:
     map-underscore-to-camel-case: true
     arg-name-based-constructor-auto-mapping: true
 management:
+  metrics:
+    distribution:
+      slo:
+        event.delivery.stage: 5ms,25ms,100ms,500ms,1s,5s,15s,30s,60s,120s
   tracing:
     sampling:
       probability: ${TRACE_SAMPLE_RATE:1.0}

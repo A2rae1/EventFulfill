@@ -2,8 +2,10 @@ package cn.hm.event.domain;
 
 import cn.hm.event.domain.Rows.*;
 import cn.hm.event.persistence.EventMapper;
+import io.opentelemetry.context.Context;
 import java.time.*;
 import java.util.*;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -15,16 +17,22 @@ import org.springframework.transaction.annotation.Transactional;
  */
 @Service
 public class BookingService {
-  private static final int ALLOCATION_BATCH_SIZE = 32;
+  private final int allocationBatchSize;
   private final EventMapper db;
   private final Clock clock;
   private final TransactionRetrier transactions;
 
   @org.springframework.beans.factory.annotation.Autowired
-  public BookingService(EventMapper db, Clock clock, TransactionRetrier transactions) {
+  public BookingService(EventMapper db, Clock clock, TransactionRetrier transactions,
+                        @Value("${app.booking-allocation-batch-size:32}") int allocationBatchSize) {
     this.db = db;
     this.clock = clock;
     this.transactions = transactions;
+    this.allocationBatchSize = Math.max(1, Math.min(128, allocationBatchSize));
+  }
+
+  public BookingService(EventMapper db, Clock clock, TransactionRetrier transactions) {
+    this(db, clock, transactions, 32);
   }
 
   public LocalDateTime now() {
@@ -96,20 +104,76 @@ public class BookingService {
 
   /** Request acceptance is durable, not a promise that a place was allocated. */
   public Booking submit(String user, String sessionId, String key) {
-    if (key == null || key.isBlank() || key.length() > 100)
-      throw new DomainException(400, "IDEMPOTENCY_KEY", "需要1–100字符的幂等键");
+    checkBookingKey(key);
     return transactions.execute(()->submitOnce(user,sessionId,key));
   }
 
-  private Booking submitOnce(String user,String sessionId,String key) {
+  public Booking findSubmitted(String user, String sessionId, String key) {
+    checkBookingKey(key);
+    Booking existing = db.submittedBooking(user, key);
+    if (existing != null && !sessionId.equals(existing.sessionId()))
+      throw DomainException.conflict("同一幂等键不可用于不同场次");
+    return existing;
+  }
+
+  private static void checkBookingKey(String key) {
+    if (key == null || key.isBlank() || key.length() > 100)
+      throw new DomainException(400, "IDEMPOTENCY_KEY", "需要1–100字符的幂等键");
+  }
+
+  private Map<String, Object> reserveBooking(String user, String sessionId, String key) {
     // Reserve an actual unique row before acquiring aggregate locks: no missing-key locking read.
     db.reserveBookingKey(user,key,sessionId);
     var reservation=db.bookingKey(user,key);
     if (!sessionId.equals(reservation.get("session_id")))
       throw DomainException.conflict("同一幂等键不可用于不同场次");
-    Session s = locked(sessionId);
+    return reservation;
+  }
+
+  private Booking submitOnce(String user,String sessionId,String key) {
+    var reservation = reserveBooking(user, sessionId, key);
+    // A bound key only needs the current request state; replay does not alter capacity.
     if (reservation.get("request_id") instanceof String previous) return db.currentRequest(previous);
-    if (!s.published()) throw DomainException.conflict("场次尚未发布");
+    return acceptBooking(user, key, locked(sessionId));
+  }
+
+  record BookingIntent(String user, String key) {}
+
+  List<Booking> submitBatch(String sessionId, List<BookingIntent> intents, List<Context> contexts) {
+    intents.forEach(intent -> checkBookingKey(intent.key()));
+    return transactions.execute(() -> {
+      var reservations = new HashMap<BookingIntent, Map<String, Object>>();
+      // Keep the same lock order as a single submission: keys before session.
+      for (var intent : intents.stream().distinct()
+          .sorted(Comparator.comparing(BookingIntent::user).thenComparing(BookingIntent::key)).toList()) {
+        reservations.put(intent, reserveBooking(intent.user(), sessionId, intent.key()));
+      }
+      boolean hasNewKey = reservations.values().stream().anyMatch(row -> row.get("request_id") == null);
+      Session session = hasNewKey ? locked(sessionId) : null;
+      var results = new ArrayList<Booking>(intents.size());
+      var handled = new HashMap<BookingIntent, Booking>();
+      for (int index = 0; index < intents.size(); index++) {
+        var intent = intents.get(index);
+        var original = handled.get(intent);
+        if (original == null) {
+          if (reservations.get(intent).get("request_id") instanceof String previous) {
+            original = db.currentRequest(previous);
+          } else {
+            try (var ignored = contexts.get(index).makeCurrent()) {
+              original = acceptBooking(intent.user(), intent.key(), session);
+            }
+          }
+          handled.put(intent, original);
+        }
+        results.add(original);
+      }
+      return results;
+    });
+  }
+
+  private Booking acceptBooking(String user, String key, Session session) {
+    if (!session.published()) throw DomainException.conflict("场次尚未发布");
+    String sessionId = session.id();
     Booking active = db.currentActive(sessionId, user);
     if (active != null) {
       db.bindBookingKey(user,key,active.id());
@@ -126,25 +190,38 @@ public class BookingService {
 
   @Transactional
   public void allocate(String sessionId) {
+    if (allocateBatch(sessionId)) event("BOOKING_ACCEPTED", sessionId, sessionId);
+  }
+
+  @Transactional
+  public boolean allocateScheduled(String sessionId) {
+    return allocateBatch(sessionId);
+  }
+
+  private boolean allocateBatch(String sessionId) {
     Session session = locked(sessionId);
     int available = promote(session);
     // One lookahead row signals continuation without rereading and locking another batch.
-    List<Booking> pending = db.pendingBatch(sessionId, ALLOCATION_BATCH_SIZE + 1);
+    List<Booking> pending = db.pendingBatch(sessionId, allocationBatchSize + 1);
     boolean waitingWithCapacity = available > 0 && db.firstWait(sessionId) != null;
-    for (Booking b : pending.subList(0, Math.min(pending.size(), ALLOCATION_BATCH_SIZE))) {
+    var wait = new ArrayList<WaitlistInsert>();
+    for (Booking b : pending.subList(0, Math.min(pending.size(), allocationBatchSize))) {
       if (available > 0 && !waitingWithCapacity) {
         takeSeat(sessionId);
         hold(b, "DIRECT", session);
         available--;
       }
       else {
-        db.insertWait(new WaitEntry(id(), b.seq(), b.id(), sessionId, b.userId(), "WAITING"));
-        db.requestState(b.id(), "WAITING", null);
-        event("WAITLIST_JOINED", b.id(), b.userId());
+        wait.add(new WaitlistInsert(id(), b.seq(), b.id(), sessionId, b.userId(), id()));
       }
     }
-    if (pending.size() > ALLOCATION_BATCH_SIZE || waitingWithCapacity)
-      event("BOOKING_ACCEPTED", sessionId, sessionId);
+    if (!wait.isEmpty() &&
+        (db.insertWaitBatch(wait) != wait.size() ||
+         db.markWaitBatch(wait) != wait.size() ||
+         db.enqueueWaitBatch(wait, now(), TraceContext.parent()) != wait.size())) {
+      throw new IllegalStateException("Incomplete waitlist batch");
+    }
+    return pending.size() > allocationBatchSize || waitingWithCapacity;
   }
 
   private void hold(Booking b, String kind, Session session) {
@@ -170,7 +247,7 @@ public class BookingService {
 
   private int promote(Session session) {
     int available = session.capacity() - session.used();
-    for (int processed = 0; processed < ALLOCATION_BATCH_SIZE && available > 0; processed++) {
+    for (int processed = 0; processed < allocationBatchSize && available > 0; processed++) {
       WaitEntry w = db.firstWait(session.id());
       if (w == null) break;
       takeSeat(session.id());
@@ -294,15 +371,16 @@ public class BookingService {
    */
   @Transactional
   public Map<String, Object> payment(String eventId, String orderId, int amount) {
+    Map<String, Object> snapshot = db.payment(eventId);
+    // Recorded payment events are immutable. Only an exact replay can bypass the session lock.
+    if (snapshot != null && matchesPaymentOrder(snapshot, orderId) && paymentAmount(snapshot) == amount)
+      return snapshot;
     Order o = lockOrder(orderId);
     Map<String, Object> prior = db.currentPayment(eventId);
     if (prior != null) {
-      if (!Objects.equals(prior.get("order_id"), orderId)
-          && !Objects.equals(prior.get("ORDER_ID"), orderId))
+      if (!matchesPaymentOrder(prior, orderId))
         throw DomainException.conflict("回调编号已用于其他订单");
-      Object oldAmount =
-          prior.containsKey("amount_cents") ? prior.get("amount_cents") : prior.get("AMOUNT_CENTS");
-      if (((Number) oldAmount).intValue() != amount) throw DomainException.conflict("回调金额不一致");
+      if (paymentAmount(prior) != amount) throw DomainException.conflict("回调金额不一致");
       return prior;
     }
     if (o.priceCents() <= 0 || amount != o.priceCents())
@@ -322,6 +400,17 @@ public class BookingService {
     db.insertPayment(eventId, orderId, outcome, amount, now());
     audit("mock-gateway", "PAYMENT_" + outcome, orderId, eventId);
     return db.currentPayment(eventId);
+  }
+
+  private static boolean matchesPaymentOrder(Map<String, Object> payment, String orderId) {
+    return Objects.equals(payment.get("order_id"), orderId)
+        || Objects.equals(payment.get("ORDER_ID"), orderId);
+  }
+
+  private static int paymentAmount(Map<String, Object> payment) {
+    Object value = payment.containsKey("amount_cents")
+        ? payment.get("amount_cents") : payment.get("AMOUNT_CENTS");
+    return ((Number) value).intValue();
   }
 
   @Transactional

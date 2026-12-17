@@ -12,7 +12,7 @@ import org.springframework.web.bind.annotation.*;
 public class SummaryController {
     private final BatchSummaries service;
     public SummaryController(BatchSummaries service){this.service=service;}
-    public record Input(@NotEmpty @Size(max=20) List<@NotBlank @Size(max=36) String> sessionIds){}
+    public record Input(@NotEmpty @Size(max=BatchSummaries.MAX_BATCH_SIZE) List<@NotBlank @Size(max=36) String> sessionIds){}
     @PostMapping("/api/organizer/session-summaries") @PreAuthorize("hasRole('ORGANIZER')")
     public Object summaries(Authentication auth,@Valid @RequestBody Input body){return service.load(auth.getName(),body.sessionIds());}
 }

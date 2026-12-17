@@ -12,6 +12,8 @@ public final class Rows {
     public record Order(String id, String requestId, String sessionId, String userId,
                         String status, String kind, int priceCents, LocalDateTime expiresAt, long version) {}
     public record WaitEntry(String id, long seq, String requestId, String sessionId, String userId, String status) {}
+    public record WaitlistInsert(String id, long seq, String requestId, String sessionId, String userId,
+                                 String eventId) {}
     public record Ticket(String id, String orderId, String userId, String token, String status, LocalDateTime checkedAt) {}
     public record User(String id, String passwordHash, String role) {}
     public record Outbox(String id, String topic, String aggregateId, String payload, String status,

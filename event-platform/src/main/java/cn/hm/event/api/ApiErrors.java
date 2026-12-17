@@ -10,7 +10,11 @@ import org.springframework.web.bind.annotation.*;
 @RestControllerAdvice
 public class ApiErrors {
     @ExceptionHandler(DomainException.class)
-    public ResponseEntity<?> domain(DomainException e) { return ResponseEntity.status(e.status()).body(Map.of("code",e.code(),"message",e.getMessage())); }
+    public ResponseEntity<?> domain(DomainException e) {
+        var response = ResponseEntity.status(e.status());
+        if ("ADMISSION_BUSY".equals(e.code())) response.header("Retry-After", "1");
+        return response.body(Map.of("code", e.code(), "message", e.getMessage()));
+    }
     @ExceptionHandler(MethodArgumentNotValidException.class)
     public ResponseEntity<?> invalid(MethodArgumentNotValidException e) { return ResponseEntity.badRequest().body(Map.of("code","INVALID_INPUT","message","字段不合法，请检查输入")); }
     @ExceptionHandler(DataIntegrityViolationException.class)

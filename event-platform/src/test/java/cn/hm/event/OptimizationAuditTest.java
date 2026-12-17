@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 import cn.hm.event.domain.*;
+import cn.hm.event.messaging.EventConsumer;
 import cn.hm.event.persistence.*;
 import java.util.*;
 import java.util.concurrent.*;
@@ -20,6 +21,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 class OptimizationAuditTest {
   @Autowired BookingService booking;
   @Autowired EventMapper db;
+  @Autowired EventConsumer consumer;
   @Autowired JdbcTemplate jdbc;
   @Autowired TransactionTemplate tx;
   @Autowired TransactionRetrier retrier;
@@ -31,6 +33,27 @@ class OptimizationAuditTest {
     var a=booking.createActivity("audit-owner","audit","");
     var s=booking.createSession("audit-owner",a.id(),"audit",7,0,600);
     return booking.publish("audit-owner",s.id());
+  }
+
+  @Test void coalescedReceiptsRollBackAllocationOnWriteFailureAndThenReplay() {
+    var s = session();
+    var request = booking.submit("batch-replay-user", s.id(), UUID.randomUUID().toString());
+    var existing = UUID.randomUUID().toString();
+    var pending = UUID.randomUUID().toString();
+    db.receipt("rocketmq", existing, booking.now());
+
+    assertThatThrownBy(() -> consumer.consumeBookings(s.id(), List.of(existing, pending, "x".repeat(37))))
+        .isInstanceOf(org.springframework.dao.DataAccessException.class);
+    assertThat(db.pending(s.id())).extracting(Rows.Booking::id).containsExactly(request.id());
+    assertThat(db.session(s.id()).used()).isZero();
+    assertThat(db.received("rocketmq", pending)).isZero();
+
+    consumer.consumeBookings(s.id(), List.of(existing, pending, pending));
+    consumer.consumeBookings(s.id(), List.of(existing, pending));
+    assertThat(db.pending(s.id())).isEmpty();
+    assertThat(db.session(s.id()).used()).isEqualTo(1);
+    assertThat(db.received("rocketmq", existing)).isEqualTo(1);
+    assertThat(db.received("rocketmq", pending)).isEqualTo(1);
   }
 
   @Test void allocationHasBoundedTransactionsAndEventuallyDrainsBacklog() {
@@ -74,10 +97,34 @@ class OptimizationAuditTest {
     assertThat(calls.getOrDefault("pendingBatch",0)).isEqualTo(1);
     assertThat(calls.getOrDefault("firstWait",0)).isZero();
     assertThat(calls.getOrDefault("take",0)).isZero();
+    assertThat(calls.getOrDefault("insertWaitBatch",0)).isEqualTo(1);
+    assertThat(calls.getOrDefault("markWaitBatch",0)).isEqualTo(1);
+    assertThat(calls.getOrDefault("enqueueWaitBatch",0)).isEqualTo(1);
+    assertThat(jdbc.queryForObject(
+        "SELECT COUNT(*) FROM outbox_event e JOIN waitlist_entry w ON e.aggregate_id=w.request_id"
+        + " WHERE e.topic='WAITLIST_JOINED' AND w.session_id=? AND e.payload=w.user_id",
+        Integer.class,s.id())).isEqualTo(32);
+  }
+
+  @Test void incompleteOutboxWriteRollsBackWaitlistAndRequestState() {
+    var s=session();
+    for(int i=0;i<7;i++) booking.submit("rollback-fill-"+i,s.id(),UUID.randomUUID().toString());
+    booking.allocate(s.id());
+    for(int i=0;i<3;i++) booking.submit("rollback-wait-"+i,s.id(),UUID.randomUUID().toString());
+    var fault=mock(EventMapper.class,org.mockito.AdditionalAnswers.delegatesTo(db));
+    doReturn(0).when(fault).enqueueWaitBatch(anyList(),any(),nullable(String.class));
+    var measured=new BookingService(fault,java.time.Clock.systemUTC(),retrier);
+    assertThatThrownBy(()->tx.executeWithoutResult(status->measured.allocate(s.id())))
+        .isInstanceOf(IllegalStateException.class).hasMessage("Incomplete waitlist batch");
+    assertThat(db.pending(s.id())).hasSize(3);
+    assertThat(db.waitlist(s.id())).isEmpty();
+    assertThat(db.session(s.id()).used()).isEqualTo(7);
   }
 
   @Test void lockedHotSessionBlocksAcceptanceButOtherSessionContinues() throws Exception {
     var hot=session(); var other=session();
+    var replayKey=UUID.randomUUID().toString();
+    var original=booking.submit("audit-replay",hot.id(),replayKey);
     var locked=new CountDownLatch(1); var release=new CountDownLatch(1); var caller=new CountDownLatch(1);
     var pool=Executors.newFixedThreadPool(3);
     try {
@@ -86,15 +133,54 @@ class OptimizationAuditTest {
       var waiting=pool.submit(()->{caller.countDown();return booking.submit("audit-hot",hot.id(),UUID.randomUUID().toString());});
       assertThat(caller.await(1,TimeUnit.SECONDS)).isTrue();
       assertThatThrownBy(()->waiting.get(200,TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+      assertThat(pool.submit(()->booking.submit("audit-replay",hot.id(),replayKey)).get(2,TimeUnit.SECONDS).id())
+          .isEqualTo(original.id());
       assertThat(pool.submit(()->booking.submit("audit-other",other.id(),UUID.randomUUID().toString())).get(2,TimeUnit.SECONDS).status()).isEqualTo("ACCEPTED");
       release.countDown(); holder.get(2,TimeUnit.SECONDS); assertThat(waiting.get(2,TimeUnit.SECONDS).status()).isEqualTo("ACCEPTED");
       System.out.println("AUDIT E-LOCK hot acceptance blocked >200ms by injected row lock; other session accepted");
     } finally {release.countDown();pool.shutdownNow();}
   }
 
+  @Test void exactPaymentReplayReturnsWhileTheSessionIsLocked() throws Exception {
+    var activity = booking.createActivity("audit-owner", "payment replay", "");
+    var session = booking.createSession("audit-owner", activity.id(), "payment replay", 1, 500, 600);
+    booking.publish("audit-owner", session.id());
+    var request = booking.submit("audit-payment", session.id(), UUID.randomUUID().toString());
+    booking.allocate(session.id());
+    String order = db.currentRequest(request.id()).orderId();
+    String event = UUID.randomUUID().toString();
+    var paid = booking.payment(event, order, 500);
+    var locked = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var workers = Executors.newFixedThreadPool(2);
+    try {
+      var holder = workers.submit(() -> tx.executeWithoutResult(status -> {
+        db.lockSession(session.id());
+        locked.countDown();
+        try {
+          if (!release.await(8, TimeUnit.SECONDS)) throw new AssertionError("Session lock not released");
+        } catch (InterruptedException interrupted) {
+          Thread.currentThread().interrupt();
+          throw new AssertionError(interrupted);
+        }
+      }));
+      assertThat(locked.await(3, TimeUnit.SECONDS)).isTrue();
+      assertThat(workers.submit(() -> booking.payment(event, order, 500)).get(2, TimeUnit.SECONDS))
+          .isEqualTo(paid);
+      release.countDown();
+      holder.get(2, TimeUnit.SECONDS);
+      assertThatThrownBy(() -> booking.payment(event, order, 501)).isInstanceOf(DomainException.class);
+    } finally {
+      release.countDown();
+      workers.shutdownNow();
+    }
+  }
+
   @Test void futureTimeoutDoesNotCancelUnderlyingSummaryWork() throws Exception {
     var events=mock(EventMapper.class); var stats=mock(SessionSummaryMapper.class);
-    var s=session();when(events.session(s.id())).thenReturn(s);
+    var s=session();
+    when(events.sessionScopes(List.of(s.id())))
+        .thenReturn(List.of(new EventMapper.SessionScope(s.id(), s.ownerId())));
     var started=new CountDownLatch(1); var release=new CountDownLatch(1);
     when(stats.summary(s.id())).thenAnswer(invocation->{started.countDown();release.await(6,TimeUnit.SECONDS);return null;});
     var pool=AsyncWork.pool(1,1,1);pool.initialize();
@@ -111,7 +197,9 @@ class OptimizationAuditTest {
     var events = mock(EventMapper.class);
     var stats = mock(SessionSummaryMapper.class);
     var session = session();
-    when(events.session(anyString())).thenReturn(session);
+    when(events.sessionScopes(List.of("queued-one", "queued-two"))).thenReturn(List.of(
+        new EventMapper.SessionScope("queued-one", session.ownerId()),
+        new EventMapper.SessionScope("queued-two", session.ownerId())));
     var executor = AsyncWork.pool(1, 1, 4);
     executor.initialize();
     var release = new CountDownLatch(1);

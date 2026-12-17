@@ -14,7 +14,10 @@ public class AsyncWork {
         pool.setAwaitTerminationSeconds(3);pool.setWaitForTasksToCompleteOnShutdown(true);
         return pool;
     }
-    @Bean("summaryExecutor") public ThreadPoolTaskExecutor summaryExecutor(){return pool(2,4,16);}
+    @Bean("summaryExecutor") public ThreadPoolTaskExecutor summaryExecutor(){
+        // One valid request can submit its whole batch before any parked worker runs.
+        return pool(2,4,BatchSummaries.MAX_BATCH_SIZE);
+    }
     @Bean(name={"taskScheduler","reconcileScheduler"}) @Primary
     public org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler reconcileScheduler(){
         var scheduler=new org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler();

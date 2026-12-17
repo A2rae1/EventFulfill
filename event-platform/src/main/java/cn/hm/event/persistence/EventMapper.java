@@ -16,6 +16,10 @@ public interface EventMapper {
   @Select("SELECT session_id,request_id FROM booking_idempotency WHERE user_id=#{user} AND idem_key=#{key} FOR UPDATE")
   Map<String,Object> bookingKey(@Param("user") String user,@Param("key") String key);
 
+  @Select("SELECT b.* FROM booking_idempotency i JOIN booking_request b ON b.id=i.request_id"
+      + " AND b.user_id=i.user_id AND b.session_id=i.session_id WHERE i.user_id=#{user} AND i.idem_key=#{key}")
+  Booking submittedBooking(@Param("user") String user, @Param("key") String key);
+
   @Update("UPDATE booking_idempotency SET request_id=#{request} WHERE user_id=#{user} AND idem_key=#{key}")
   int bindBookingKey(@Param("user") String user,@Param("key") String key,@Param("request") String request);
   @Insert("INSERT INTO activity VALUES(#{id},#{ownerId},#{title},#{description},#{createdAt})")
@@ -34,6 +38,17 @@ public interface EventMapper {
 
   @Select("SELECT * FROM event_session WHERE id=#{id}")
   Session session(String id);
+
+  record SessionScope(String requestedId, String ownerId) {}
+
+  @Select({"<script>",
+      "SELECT requested.id AS requested_id, s.owner_id FROM (",
+      "<foreach collection='ids' item='id' separator=' UNION ALL '>",
+      "SELECT CONCAT('', #{id}) AS id",
+      "</foreach>",
+      ") requested JOIN event_session s ON s.id=requested.id",
+      "</script>"})
+  List<SessionScope> sessionScopes(@Param("ids") List<String> ids);
 
   @Select("SELECT * FROM event_session WHERE id=#{id} FOR UPDATE")
   Session lockSession(String id);
@@ -57,6 +72,12 @@ public interface EventMapper {
 
   @Select("SELECT * FROM booking_request WHERE id=#{id}")
   Booking request(String id);
+
+  // A settled individual request can still provide a useful wakeup for newer committed requests.
+  @Select("SELECT EXISTS(SELECT 1 FROM booking_request WHERE id=#{id} AND session_id=#{sessionId}"
+      + " AND status IN ('WAITING','HELD','CONFIRMED','CANCELLED','EXPIRED','REFUNDED'))"
+      + " AND NOT EXISTS(SELECT 1 FROM booking_request WHERE session_id=#{sessionId} AND status='ACCEPTED')")
+  boolean redundantBookingWakeup(@Param("id") String id, @Param("sessionId") String sessionId);
 
   @Select("SELECT * FROM booking_request WHERE id=#{id} FOR UPDATE")
   Booking currentRequest(String id);
@@ -133,10 +154,34 @@ public interface EventMapper {
   @Select("SELECT status FROM allocation WHERE order_id=#{id}")
   String allocationStatus(String id);
 
-  @Insert(
-      "INSERT INTO waitlist_entry"
-          + " VALUES(#{id},#{seq},#{requestId},#{sessionId},#{userId},'WAITING')")
-  int insertWait(WaitEntry row);
+  @Insert("""
+      <script>
+      INSERT INTO waitlist_entry(id,seq,request_id,session_id,user_id,status) VALUES
+      <foreach collection="rows" item="row" separator=",">
+      (#{row.id},#{row.seq},#{row.requestId},#{row.sessionId},#{row.userId},'WAITING')
+      </foreach>
+      </script>
+      """)
+  int insertWaitBatch(@Param("rows") List<WaitlistInsert> rows);
+
+  @Update("""
+      <script>
+      UPDATE booking_request SET status='WAITING',order_id=NULL WHERE status='ACCEPTED' AND id IN
+      <foreach collection="rows" item="row" open="(" close=")" separator=",">#{row.requestId}</foreach>
+      </script>
+      """)
+  int markWaitBatch(@Param("rows") List<WaitlistInsert> rows);
+
+  @Insert("""
+      <script>
+      INSERT INTO outbox_event(id,topic,aggregate_id,payload,status,attempts,available_at,created_at,trace_parent) VALUES
+      <foreach collection="rows" item="row" separator=",">
+      (#{row.eventId},'WAITLIST_JOINED',#{row.requestId},#{row.userId},'PENDING',0,#{now},#{now},#{parent})
+      </foreach>
+      </script>
+      """)
+  int enqueueWaitBatch(@Param("rows") List<WaitlistInsert> rows, @Param("now") LocalDateTime now,
+                       @Param("parent") String parent);
 
   @Select(
       "SELECT * FROM waitlist_entry WHERE session_id=#{id} AND status='WAITING' ORDER BY seq LIMIT"
@@ -208,8 +253,10 @@ public interface EventMapper {
   @Select(
       "SELECT id,topic,aggregate_id,payload,status,attempts,available_at,created_at,last_error,"
           + "lease_until,lease_token,trace_parent FROM outbox_event WHERE (status='PENDING' AND available_at<=#{now}) OR"
-          + " (status='SENDING' AND lease_until<=#{now}) ORDER BY created_at LIMIT 100")
+          + " (status='SENDING' AND lease_until<=#{now}) ORDER BY created_at LIMIT " + OUTBOX_SCAN_LIMIT)
   List<Outbox> dispatchable(LocalDateTime now);
+
+  int OUTBOX_SCAN_LIMIT = 100;
 
   @Update("UPDATE outbox_event SET status='PENDING',available_at=#{at},lease_token=NULL,lease_until=NULL WHERE id=#{id} AND ((status='PENDING' AND available_at<#{at}) OR (status='SENDING' AND lease_until<=#{now}))")
   int deferLocalDeadline(@Param("id") String id, @Param("at") LocalDateTime at, @Param("now") LocalDateTime now);
@@ -254,9 +301,18 @@ public interface EventMapper {
       "SELECT COUNT(*) FROM consumer_receipt WHERE consumer_name=#{consumer} AND event_id=#{id}")
   int received(@Param("consumer") String consumer, @Param("id") String id);
 
+  @Select("<script>SELECT event_id FROM consumer_receipt WHERE consumer_name=#{consumer} AND event_id IN "
+      + "<foreach collection='ids' item='id' open='(' separator=',' close=')'>#{id}</foreach></script>")
+  List<String> receivedIds(@Param("consumer") String consumer, @Param("ids") List<String> ids);
+
   @Insert("INSERT INTO consumer_receipt VALUES(#{consumer},#{id},#{now})")
   int receipt(
       @Param("consumer") String consumer, @Param("id") String id, @Param("now") LocalDateTime now);
+
+  @Insert("<script>INSERT INTO consumer_receipt VALUES "
+      + "<foreach collection='ids' item='id' separator=','>(#{consumer},#{id},#{now})</foreach></script>")
+  int receiptBatch(@Param("consumer") String consumer, @Param("ids") List<String> ids,
+      @Param("now") LocalDateTime now);
 
   @Insert("INSERT INTO notification VALUES(#{id},#{userId},#{eventId},#{message},#{now})")
   int notify(

@@ -9,14 +9,21 @@ import org.springframework.stereotype.Service;
 
 @Service
 public class BatchSummaries {
+    public static final int MAX_BATCH_SIZE = 20;
     private final EventMapper events;private final SessionSummaryMapper stats;private final ThreadPoolTaskExecutor pool;
     public BatchSummaries(EventMapper events,SessionSummaryMapper stats,@Qualifier("summaryExecutor")ThreadPoolTaskExecutor pool){this.events=events;this.stats=stats;this.pool=pool;}
     public record Result(String sessionId,String status,SessionSummaryMapper.Counts counts){}
     public List<Result> load(String owner,List<String> input){
-        if(input.isEmpty()||input.size()>20)throw new DomainException(400,"BATCH_SIZE","每批须为1至20个场次");
+        if(input.isEmpty()||input.size()>MAX_BATCH_SIZE)throw new DomainException(400,"BATCH_SIZE","每批须为1至20个场次");
         List<String> ids=new ArrayList<>(new LinkedHashSet<>(input));
         // Validate the entire scope before submitting any cross-thread read. A ThreadLocal never grants authority.
-        for(String id:ids){var session=events.session(id);if(session==null)throw DomainException.missing();if(!session.ownerId().equals(owner))throw DomainException.forbidden();}
+        var owners = new HashMap<String, String>();
+        for (var scope : events.sessionScopes(ids)) owners.put(scope.requestedId(), scope.ownerId());
+        for (String id : ids) {
+            String sessionOwner = owners.get(id);
+            if (sessionOwner == null) throw DomainException.missing();
+            if (!sessionOwner.equals(owner)) throw DomainException.forbidden();
+        }
         List<CompletableFuture<Result>> pending=new ArrayList<>();
         for(String id:ids){
             try{pending.add(CompletableFuture.supplyAsync(()->new Result(id,"OK",stats.summary(id)),pool)

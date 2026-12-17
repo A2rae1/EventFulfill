@@ -6,14 +6,19 @@ import cn.hm.event.persistence.EventMapper;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
+import java.time.Duration;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import org.apache.rocketmq.client.consumer.DefaultMQPushConsumer;
 import org.apache.rocketmq.client.consumer.listener.*;
 import org.apache.rocketmq.client.producer.DefaultMQProducer;
+import org.apache.rocketmq.client.producer.SendResult;
 import org.apache.rocketmq.client.producer.SendStatus;
 import org.apache.rocketmq.common.message.Message;
+import org.apache.rocketmq.common.message.MessageExt;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -34,43 +39,152 @@ public class RocketMqAdapter {
     @Value("${app.mq-max-retries:5}") private int maxRetries;
     @Value("${app.mq-retry-delay-level:0}") private int retryDelay;
     @Value("${app.mq-publish-batch-size:32}") private int publishBatchSize;
+    @Value("${app.mq-consume-batch-size:1}") private int consumeBatchSize;
+    @Value("${app.mq-consume-threads-min:2}") private int consumeThreadsMin;
+    @Value("${app.mq-consume-threads-max:4}") private int consumeThreadsMax;
+    @Value("${app.mq-publisher-enabled:true}") private boolean publisherEnabled = true;
+    @Value("${app.mq-consumer-enabled:true}") private boolean consumerEnabled = true;
+    private long lastDispatchEnd;
     @Value("${app.mq-database-batch-enabled:true}") private boolean databaseBatchEnabled=true;
     private record Leased(Outbox event, String token, Message message) {}
+    private record Delivery(MessageExt message, String id, String topic, String aggregate, String payload) {}
     public RocketMqAdapter(EventMapper db,BookingService booking,EventConsumer handler,ObjectMapper json,ConsumerFailures failures,MessageTracing tracing,io.micrometer.core.instrument.MeterRegistry metrics) {this.db=db;this.booking=booking;this.handler=handler;this.json=json;this.failures=failures;this.tracing=tracing;this.metrics=metrics;}
     @PostConstruct public void start() throws Exception {
-        producer.setNamesrvAddr(namesrv); producer.setInstanceName(BookingService.id()); producer.setSendMsgTimeout(5000); producer.setRetryTimesWhenSendFailed(1); producer.start();
-        consumer.setConsumerGroup(group);consumer.setNamesrvAddr(namesrv); consumer.setInstanceName(BookingService.id()); consumer.setConsumeThreadMin(2); consumer.setConsumeThreadMax(4); consumer.setMaxReconsumeTimes(maxRetries);
+        if (publisherEnabled) {
+            producer.setNamesrvAddr(namesrv);
+            producer.setInstanceName(BookingService.id());
+            producer.setSendMsgTimeout(5000);
+            producer.setRetryTimesWhenSendFailed(1);
+            producer.start();
+        }
+        if (!consumerEnabled) return;
+        int minThreads = Math.max(1, Math.min(32, consumeThreadsMin));
+        int maxThreads = Math.max(minThreads, Math.min(32, consumeThreadsMax));
+        consumer.setConsumerGroup(group);consumer.setNamesrvAddr(namesrv); consumer.setInstanceName(BookingService.id()); consumer.setConsumeThreadMin(minThreads); consumer.setConsumeThreadMax(maxThreads); consumer.setMaxReconsumeTimes(maxRetries);
+        consumer.setConsumeMessageBatchMaxSize(Math.max(1, Math.min(consumeBatchSize, 16)));
         consumer.subscribe(topic,"*");
-        consumer.registerMessageListener((MessageListenerConcurrently)(messages,context)->{
-            for(var message:messages) {
-                String eventId=message.getMsgId();
-                try {
-                    var e=json.readTree(message.getBody());
-                    eventId=e.path("id").asText();
-                    if(!eventId.matches("[a-fA-F0-9-]{36}"))throw new IllegalArgumentException("Invalid event identifier");
-                    tracing.consume(message.getUserProperty("traceparent"),()->handler.consume(e.path("id").asText(),e.path("topic").asText(),e.path("aggregate").asText(),e.path("payload").asText()));
-                    // The inbox and business transaction already committed. Diagnostic
-                    // storage must not turn success into retries or eventual dead letters.
-                    try {failures.resolved(group,eventId);}
-                    catch(RuntimeException diagnosticError) {
-                        metrics.counter("event.mq.diagnostics","result","resolve_deferred").increment();
-                        log.warn("consumer_diagnostics_deferred event={} type={}",eventId,diagnosticError.getClass().getSimpleName());
+        consumer.registerMessageListener((MessageListenerConcurrently) this::consumeDeliveries);
+        consumer.start();
+    }
+
+    private ConsumeConcurrentlyStatus consumeDeliveries(List<MessageExt> messages, ConsumeConcurrentlyContext context) {
+        int offset = 0;
+        while (offset < messages.size()) {
+            List<Delivery> batch = new ArrayList<>();
+            try {
+                Delivery first = decode(messages.get(offset));
+                batch.add(first);
+                if (consumeBatchSize > 1 && "BOOKING_ACCEPTED".equals(first.topic())) {
+                    for (int i = offset + 1; i < messages.size(); i++) {
+                        Delivery next;
+                        try {
+                            next = decode(messages.get(i));
+                        } catch (Exception invalid) {
+                            // The invalid delivery will be handled at its own offset.
+                            break;
+                        }
+                        if (!first.topic().equals(next.topic()) || !first.payload().equals(next.payload())) {
+                            break;
+                        }
+                        batch.add(next);
                     }
-                    metrics.counter("event.mq.deliveries","result","ok").increment();
-                } catch(Exception ex) {
-                    try{failures.failed(group,eventId,message.getReconsumeTimes(),ex);}catch(Exception ignored){/* Business failure must still be retried if diagnostics storage is unavailable. */}
-                    if(retryDelay>0)context.setDelayLevelWhenNextConsume(retryDelay);
-                    metrics.counter("event.mq.deliveries","result","retry").increment();
-                    return ConsumeConcurrentlyStatus.RECONSUME_LATER;
                 }
+                consumeBatch(batch);
+            } catch (Exception error) {
+                if (batch.isEmpty()) {
+                    MessageExt failed = messages.get(offset);
+                    deliveryFailed(failed.getMsgId(), failed.getReconsumeTimes(), error);
+                }
+                for (Delivery item : batch) {
+                    deliveryFailed(item.id(), item.message().getReconsumeTimes(), error);
+                }
+                if (retryDelay > 0) context.setDelayLevelWhenNextConsume(retryDelay);
+                if (offset == 0) return ConsumeConcurrentlyStatus.RECONSUME_LATER;
+                context.setAckIndex(offset - 1);
+                return ConsumeConcurrentlyStatus.CONSUME_SUCCESS;
             }
-            return ConsumeConcurrentlyStatus.CONSUME_SUCCESS;
-        }); consumer.start();
+            offset += batch.size();
+        }
+        return ConsumeConcurrentlyStatus.CONSUME_SUCCESS;
+    }
+
+    private Delivery decode(MessageExt message) throws java.io.IOException {
+        var event = json.readTree(message.getBody());
+        String id = event.path("id").asText();
+        if (!id.matches("[a-fA-F0-9-]{36}")) throw new IllegalArgumentException("Invalid event identifier");
+        return new Delivery(message, id, event.path("topic").asText(), event.path("aggregate").asText(),
+            event.path("payload").asText());
+    }
+
+    private void consumeBatch(List<Delivery> batch) throws Exception {
+        Delivery first = batch.get(0);
+        String lane = lane(first.topic());
+        long now = booking.now().toInstant(ZoneOffset.UTC).toEpochMilli();
+        for (Delivery item : batch) {
+            MessageExt message = item.message();
+            if (!lane.equals("deadline") && message.getReconsumeTimes() == 0 && message.getStoreTimestamp() > 0) {
+                record("ready_to_consumer", lane, Duration.ofMillis(now - message.getStoreTimestamp()));
+            }
+        }
+        long started = System.nanoTime();
+        try {
+            if (batch.size() > 1) {
+                tracing.consumeBatch(
+                    batch.stream().map(item -> item.message().getUserProperty("traceparent")).toList(),
+                    () -> handler.consumeBookings(first.payload(), batch.stream().map(Delivery::id).toList()));
+                metrics.counter("event.mq.booking.coalesced").increment(batch.size() - 1);
+            } else {
+                tracing.consume(first.message().getUserProperty("traceparent"),
+                    () -> handler.consume(first.id(), first.topic(), first.aggregate(), first.payload()));
+            }
+        } finally {
+            Duration elapsed = Duration.ofNanos(System.nanoTime() - started);
+            for (Delivery item : batch) record("consumer_transaction", lane, elapsed);
+        }
+        for (Delivery item : batch) {
+            // A diagnostic write happens after the booking and receipt transaction commits.
+            try { failures.resolved(group, item.id()); }
+            catch (RuntimeException error) {
+                metrics.counter("event.mq.diagnostics", "result", "resolve_deferred").increment();
+                log.warn("consumer_diagnostics_deferred event={} type={}", item.id(), error.getClass().getSimpleName());
+            }
+            metrics.counter("event.mq.deliveries", "result", "ok").increment();
+        }
+    }
+
+    private void deliveryFailed(String eventId, int reconsumeTimes, Exception error) {
+        try { failures.failed(group, eventId, reconsumeTimes, error); }
+        catch (RuntimeException ignored) { /* RocketMQ still retries when diagnostics are unavailable. */ }
+        metrics.counter("event.mq.deliveries", "result", "retry").increment();
     }
     @Scheduled(fixedDelay=700,scheduler="outboxScheduler") public void dispatch() {
+        if (!publisherEnabled) return;
+        if (lastDispatchEnd != 0) {
+            publishPhase("scheduler_gap", lastDispatchEnd);
+        }
+        long tickStart = System.nanoTime();
+        try {
+            long queryStart = System.nanoTime();
+            List<Outbox> candidates;
+            try {
+                candidates = db.dispatchable(booking.now());
+            } finally {
+                publishPhase("select", queryStart);
+            }
+            metrics.counter("event.outbox.scan", "result",
+                candidates.isEmpty() ? "empty" : candidates.size() == EventMapper.OUTBOX_SCAN_LIMIT ? "full" : "partial")
+                .increment();
+            publishCandidates(candidates);
+        } finally {
+            publishPhase("tick", tickStart);
+            lastDispatchEnd = System.nanoTime();
+        }
+    }
+
+    private void publishCandidates(List<Outbox> candidates) {
         var batch = new ArrayList<Outbox>();
         int size = Math.max(1, Math.min(32, publishBatchSize));
-        for(Outbox e:db.dispatchable(booking.now())) {
+        for(Outbox e:candidates) {
             if (e.topic().equals("ORDER_DEADLINE") || batch.size() >= size) {
                 leaseAndPublish(batch);
                 batch.clear();
@@ -81,24 +195,59 @@ public class RocketMqAdapter {
         leaseAndPublish(batch);
     }
 
+    private void publishPhase(String phase, long started) {
+        metrics.timer("event.outbox.phase", "phase", phase)
+            .record(System.nanoTime() - started, TimeUnit.NANOSECONDS);
+    }
+
+    private static String lane(String topic) {
+        return switch (topic) {
+            case "BOOKING_ACCEPTED" -> "allocation";
+            case "ORDER_DEADLINE" -> "deadline";
+            default -> "notification";
+        };
+    }
+
+    private void record(String stage, String lane, Duration duration) {
+        if (!duration.isNegative()) metrics.timer("event.delivery.stage", "stage", stage, "lane", lane)
+            .record(duration.toNanos(), TimeUnit.NANOSECONDS);
+    }
+
     private void leaseAndPublish(List<Outbox> events) {
         if (events.isEmpty()) return;
         String token = BookingService.id();
         var now = booking.now();
+        var leaseUntil = now.plusSeconds(30);
         var ids = events.stream().map(Outbox::id).toList();
         var owned = new java.util.HashSet<String>();
-        if (databaseBatchEnabled) {
-            metrics.counter("event.outbox.store.requests").increment();
-            if (db.leaseEvents(ids,token,now,now.plusSeconds(30)) == 0) return;
-            // Concurrent publishers can win different subsets. Send only rows whose
-            // current lease is ours, never the original candidate list unconditionally.
-            metrics.counter("event.outbox.store.requests").increment();
-            owned.addAll(db.leasedIds(ids,token));
-        } else {
-            for (String id:ids) {
-                metrics.counter("event.outbox.store.requests").increment();
-                if (db.leaseEvent(id,token,now,now.plusSeconds(30)) == 1) owned.add(id);
+        long leaseStarted = System.nanoTime();
+        try {
+            if (databaseBatchEnabled) {
+                long updateStarted = System.nanoTime();
+                int claimed;
+                try {
+                    metrics.counter("event.outbox.store.requests").increment();
+                    claimed = db.leaseEvents(ids, token, now, leaseUntil);
+                } finally {
+                    publishPhase("lease_update", updateStarted);
+                }
+                if (claimed == 0) return;
+                // Concurrent publishers can win different subsets. Send only rows whose current lease is ours.
+                long readStarted = System.nanoTime();
+                try {
+                    metrics.counter("event.outbox.store.requests").increment();
+                    owned.addAll(db.leasedIds(ids, token));
+                } finally {
+                    publishPhase("lease_read", readStarted);
+                }
+            } else {
+                for (String id:ids) {
+                    metrics.counter("event.outbox.store.requests").increment();
+                    if (db.leaseEvent(id, token, now, leaseUntil) == 1) owned.add(id);
+                }
             }
+        } finally {
+            publishPhase("lease", leaseStarted);
         }
         var messages = new ArrayList<Leased>();
         for (Outbox e : events) {
@@ -125,27 +274,45 @@ public class RocketMqAdapter {
                 retry(e, token, ex);
             }
         }
-        publish(messages);
+        if (booking.now().isBefore(leaseUntil)) publish(messages);
     }
 
     private void publish(List<Leased> batch) {
         if (batch.isEmpty()) return;
         try {
             metrics.counter("event.outbox.send.requests").increment();
-            var response = batch.size() == 1
-                ? producer.send(batch.get(0).message())
-                : producer.send(batch.stream().map(Leased::message).toList());
+            var sendStartedAt = booking.now();
+            long started = System.nanoTime();
+            SendResult response;
+            try {
+                response = batch.size() == 1
+                    ? producer.send(batch.get(0).message())
+                    : producer.send(batch.stream().map(Leased::message).toList());
+            } finally {
+                publishPhase("send", started);
+            }
             if (response.getSendStatus() != SendStatus.SEND_OK)
                 throw new IllegalStateException("Broker did not durably acknowledge");
+            Duration sendDuration = Duration.ofNanos(System.nanoTime() - started);
+            for (var item : batch) {
+                String lane = lane(item.event().topic());
+                record("outbox_to_publish", lane, Duration.between(item.event().createdAt(), sendStartedAt));
+                record("publish_ack", lane, sendDuration);
+            }
             int acknowledged=0;
-            if (databaseBatchEnabled) {
-                metrics.counter("event.outbox.store.requests").increment();
-                acknowledged=db.sentEvents(batch.stream().map(item->item.event().id()).toList(),batch.get(0).token());
-            } else {
-                for(var item:batch) {
+            long confirmStarted = System.nanoTime();
+            try {
+                if (databaseBatchEnabled) {
                     metrics.counter("event.outbox.store.requests").increment();
-                    acknowledged+=db.sent(item.event().id(),item.token());
+                    acknowledged=db.sentEvents(batch.stream().map(item->item.event().id()).toList(),batch.get(0).token());
+                } else {
+                    for(var item:batch) {
+                        metrics.counter("event.outbox.store.requests").increment();
+                        acknowledged+=db.sent(item.event().id(),item.token());
+                    }
                 }
+            } finally {
+                publishPhase("confirm", confirmStarted);
             }
             metrics.counter("event.outbox.publishes", "result", "ok").increment(acknowledged);
             if (acknowledged < batch.size()) metrics.counter("event.outbox.publishes","result","fenced").increment(batch.size()-acknowledged);
@@ -156,10 +323,14 @@ public class RocketMqAdapter {
         }
     }
 
+
     private void retry(Outbox event, String token, Exception error) {
         db.retry(event.id(), token, event.attempts() >= 9 ? "DEAD" : "PENDING",
             error.getClass().getSimpleName(), booking.now().plusSeconds(Math.min(60, 1L << Math.min(event.attempts(), 6))));
         metrics.counter("event.outbox.publishes", "result", event.attempts() >= 9 ? "dead" : "retry").increment();
     }
-    @PreDestroy public void stop() { consumer.shutdown(); producer.shutdown(); }
+    @PreDestroy public void stop() {
+        if (consumerEnabled) consumer.shutdown();
+        if (publisherEnabled) producer.shutdown();
+    }
 }
